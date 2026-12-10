@@ -136,6 +136,73 @@ def test_search(memory_instance):
     )
 
 
+def test_search_appends_keyword_only_exact_match(memory_instance):
+    """A long memory can contain a query identifier yet miss the semantic top-k."""
+    semantic_results = [
+        Mock(id="semantic-1", payload={"data": "Related topic one"}, score=0.9),
+        Mock(id="semantic-2", payload={"data": "Related topic two"}, score=0.8),
+    ]
+    keyword_results = [
+        Mock(
+            id="long-memory",
+            payload={"data": "A long incident note that references K7X-4821 near the end."},
+            score=9.0,
+        )
+    ]
+    memory_instance.vector_store.search = Mock(return_value=semantic_results)
+    memory_instance.vector_store.keyword_search = Mock(return_value=keyword_results)
+    memory_instance.embedding_model.embed = Mock(return_value=[0.1, 0.2, 0.3])
+
+    with patch("mem0.memory.main.lemmatize_for_bm25", return_value="k7x 4821"), \
+         patch("mem0.memory.main.extract_entities", return_value=[]):
+        result = memory_instance._search_vector_store("K7X-4821", {"user_id": "test_user"}, 20)
+
+    assert [item["id"] for item in result] == ["semantic-1", "semantic-2", "long-memory"]
+
+
+def test_search_deduplicates_keyword_hits_without_reordering_semantic_matches(memory_instance):
+    semantic_results = [
+        Mock(id="semantic-1", payload={"data": "Related topic one"}, score=0.9),
+        Mock(id="semantic-2", payload={"data": "Related topic K7X-4821"}, score=0.8),
+    ]
+    keyword_results = [
+        Mock(id="semantic-2", payload={"data": "Related topic K7X-4821"}, score=7.0),
+        Mock(id="long-memory", payload={"data": "Long note with K7X-4821"}, score=9.0),
+    ]
+    memory_instance.vector_store.search = Mock(return_value=semantic_results)
+    memory_instance.vector_store.keyword_search = Mock(return_value=keyword_results)
+    memory_instance.embedding_model.embed = Mock(return_value=[0.1, 0.2, 0.3])
+
+    with patch("mem0.memory.main.lemmatize_for_bm25", return_value="k7x 4821"), \
+         patch("mem0.memory.main.extract_entities", return_value=[]):
+        result = memory_instance._search_vector_store("K7X-4821", {"user_id": "test_user"}, 20)
+
+    assert [item["id"] for item in result] == ["semantic-1", "semantic-2", "long-memory"]
+    assert len({item["id"] for item in result}) == len(result)
+
+
+def test_search_keeps_all_exact_keyword_matches_within_result_limit(memory_instance):
+    semantic_results = [
+        Mock(id=f"semantic-{index}", payload={"data": f"Related topic {index}"}, score=0.95 - index * 0.01)
+        for index in range(20)
+    ]
+    keyword_results = [
+        Mock(id=f"exact-{index}", payload={"data": f"Long note {index} with K7X-4821"}, score=10.0 - index)
+        for index in range(3)
+    ]
+    memory_instance.vector_store.search = Mock(return_value=semantic_results)
+    memory_instance.vector_store.keyword_search = Mock(return_value=keyword_results)
+    memory_instance.embedding_model.embed = Mock(return_value=[0.1, 0.2, 0.3])
+
+    with patch("mem0.memory.main.lemmatize_for_bm25", return_value="k7x 4821"), \
+         patch("mem0.memory.main.extract_entities", return_value=[]):
+        result = memory_instance._search_vector_store("K7X-4821", {"user_id": "test_user"}, 20)
+
+    assert len(result) == 20
+    assert [item["id"] for item in result[:17]] == [f"semantic-{index}" for index in range(17)]
+    assert [item["id"] for item in result[17:]] == ["exact-0", "exact-1", "exact-2"]
+
+
 def test_search_hides_expired_memories_by_default(memory_instance):
     mock_memories = [
         Mock(id="1", payload={"data": "Expired memory", "user_id": "test_user", "expiration_date": "2000-01-01"}, score=0.9),

@@ -1,11 +1,32 @@
 import pytest
 
 from mem0.utils.scoring import (
+    extract_query_terms,
     get_bm25_params,
     normalize_bm25,
     score_and_rank,
+    text_contains_all_terms,
     ENTITY_BOOST_WEIGHT,
 )
+
+
+class TestExactKeywordTerms:
+    def test_extract_query_terms_splits_identifiers_and_folds_case(self):
+        assert extract_query_terms("Find K7X-4821") == ["find", "k7x", "4821"]
+
+    def test_text_contains_all_terms_requires_every_term(self):
+        text = "The long incident note ends with reference K7X-4821."
+        assert text_contains_all_terms(text, ["k7x", "4821"]) is True
+        assert text_contains_all_terms(text, ["k7x", "missing"]) is False
+
+    def test_text_contains_all_terms_uses_word_boundaries_for_ascii(self):
+        assert text_contains_all_terms("concatenate", ["cat"]) is False
+        assert text_contains_all_terms("the cat sat", ["cat"]) is True
+
+    def test_text_contains_all_terms_returns_false_for_empty_inputs(self):
+        assert text_contains_all_terms("", ["x"]) is False
+        assert text_contains_all_terms("any text", []) is False
+        assert text_contains_all_terms(None, ["x"]) is False
 
 
 class TestGetBm25Params:

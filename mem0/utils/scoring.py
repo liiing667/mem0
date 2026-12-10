@@ -10,7 +10,44 @@ Provides:
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Dict, List, Optional
+
+_QUERY_TERM_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def extract_query_terms(query: str) -> List[str]:
+    """Return the case-folded word terms in a query.
+
+    Hyphenated identifiers are split into their word pieces (``K7X-4821``
+    becomes ``["k7x", "4821"]``), which is also how full-text stores tokenize
+    them. Keeping this separate from lemmatization means an exact-match check
+    can run against a memory's original text rather than its lemmatized copy.
+    """
+    if not query:
+        return []
+    return [match.casefold() for match in _QUERY_TERM_RE.findall(query)]
+
+
+def text_contains_all_terms(text: str, terms: List[str]) -> bool:
+    """Return True when every term appears as a word in ``text``.
+
+    ASCII terms use alphanumeric boundaries so ``cat`` does not match
+    ``concatenate``. Non-ASCII terms fall back to substring matching because
+    defining word boundaries for scripts without spaces is unreliable.
+    """
+    if not isinstance(text, str) or not terms:
+        return False
+
+    folded = text.casefold()
+    for term in terms:
+        if term.isascii() and term.isalnum():
+            pattern = rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])"
+            if re.search(pattern, folded) is None:
+                return False
+        elif term not in folded:
+            return False
+    return True
 
 
 def get_bm25_params(query: str, *, lemmatized: Optional[str] = None) -> tuple:

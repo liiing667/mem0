@@ -68,9 +68,11 @@ from mem0.utils.factory import (
 from mem0.utils.lemmatization import lemmatize_for_bm25
 from mem0.utils.scoring import (
     ENTITY_BOOST_WEIGHT,
+    extract_query_terms,
     get_bm25_params,
     normalize_bm25,
     score_and_rank,
+    text_contains_all_terms,
 )
 from mem0.vector_stores.base import VectorStoreBase
 
@@ -449,6 +451,96 @@ def _payload_is_expired(payload: Optional[Dict[str, Any]]) -> bool:
         return date.fromisoformat(str(expiration_date)) < datetime.now(timezone.utc).date()
     except ValueError:
         return False
+
+
+_MAX_EXACT_KEYWORD_MATCHES = 5
+
+
+def _result_field(result, name: str, default=None):
+    value = getattr(result, name, None)
+    if value is None and isinstance(result, dict):
+        value = result.get(name)
+    return default if value is None else value
+
+
+def _append_exact_keyword_matches(
+    scored_results,
+    keyword_results,
+    query,
+    limit,
+    *,
+    bm25_scores,
+    threshold,
+    explain,
+    show_expired,
+):
+    """Append keyword-only memories whose original text contains every query term.
+
+    Hybrid ranking currently only scores candidates that semantic search
+    returned. A long memory can contain a rare identifier and still miss the
+    semantic top-k, so its BM25 hit was previously discarded. These exact
+    lexical hits are appended after the ranked semantic results so their
+    relative order is unchanged, and the result is deduplicated by memory id.
+    """
+    if not keyword_results or limit <= 0:
+        return scored_results
+
+    terms = extract_query_terms(query)
+    if not terms:
+        return scored_results
+
+    seen_ids = {str(item["id"]) for item in scored_results}
+    exact_matches = []
+
+    for mem in keyword_results:
+        memory_id = str(_result_field(mem, "id", ""))
+        if not memory_id or memory_id in seen_ids:
+            continue
+
+        payload = _result_field(mem, "payload", {}) or {}
+        if not show_expired and _payload_is_expired(payload):
+            continue
+
+        text = payload.get("data")
+        if not text_contains_all_terms(text, terms):
+            continue
+
+        bm25_score = bm25_scores.get(memory_id, 0.0)
+        if bm25_score <= 0:
+            raw_score = _result_field(mem, "score", 0.0) or 0.0
+            if raw_score > 0:
+                midpoint, steepness = get_bm25_params(query)
+                bm25_score = normalize_bm25(float(raw_score), midpoint, steepness)
+
+        score = bm25_score
+        max_possible_score = 2.0 if bm25_score > 0 else 1.0
+        scored_result = {
+            "id": memory_id,
+            "score": score,
+            "payload": payload,
+        }
+        if explain:
+            scored_result["score_details"] = {
+                "semantic_score": 0.0,
+                "bm25_score": bm25_score,
+                "entity_boost": 0.0,
+                "raw_score": bm25_score,
+                "max_possible_score": max_possible_score,
+                "final_score": score,
+                "threshold": threshold,
+            }
+        exact_matches.append(scored_result)
+        seen_ids.add(memory_id)
+
+        if len(exact_matches) >= _MAX_EXACT_KEYWORD_MATCHES:
+            break
+
+    if not exact_matches:
+        return scored_results
+
+    exact_matches = exact_matches[:limit]
+    remaining = max(0, limit - len(exact_matches))
+    return list(scored_results[:remaining]) + exact_matches
 
 
 setup_config()
@@ -1679,11 +1771,15 @@ class Memory(MemoryBase):
 
         # Step 7: Build candidate set from semantic results
         candidates = []
+        seen_semantic_ids = set()
         for mem in semantic_results:
             payload = mem.payload if hasattr(mem, 'payload') else {}
             if not show_expired and _payload_is_expired(payload):
                 continue
             mem_id = str(mem.id)
+            if mem_id in seen_semantic_ids:
+                continue
+            seen_semantic_ids.add(mem_id)
             candidates.append({
                 "id": mem_id,
                 "score": mem.score,
@@ -1698,6 +1794,16 @@ class Memory(MemoryBase):
             threshold=threshold,
             top_k=limit,
             explain=explain,
+        )
+        scored_results = _append_exact_keyword_matches(
+            scored_results,
+            keyword_results,
+            query,
+            limit,
+            bm25_scores=bm25_scores,
+            threshold=threshold,
+            explain=explain,
+            show_expired=show_expired,
         )
 
         # Step 9: Format results
@@ -3368,11 +3474,15 @@ class AsyncMemory(MemoryBase):
 
         # Step 7: Build candidate set from semantic results
         candidates = []
+        seen_semantic_ids = set()
         for mem in semantic_results:
             payload = mem.payload if hasattr(mem, 'payload') else {}
             if not show_expired and _payload_is_expired(payload):
                 continue
             mem_id = str(mem.id)
+            if mem_id in seen_semantic_ids:
+                continue
+            seen_semantic_ids.add(mem_id)
             candidates.append({
                 "id": mem_id,
                 "score": mem.score,
@@ -3387,6 +3497,16 @@ class AsyncMemory(MemoryBase):
             threshold=threshold,
             top_k=limit,
             explain=explain,
+        )
+        scored_results = _append_exact_keyword_matches(
+            scored_results,
+            keyword_results,
+            query,
+            limit,
+            bm25_scores=bm25_scores,
+            threshold=threshold,
+            explain=explain,
+            show_expired=show_expired,
         )
 
         # Step 9: Format results
